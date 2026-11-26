@@ -5408,7 +5408,7 @@ impl Host {
             return;
         };
         #[cfg(feature = "diagnostics")]
-        let tails = std::time::Instant::now();
+        let tail = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
@@ -5451,8 +5451,14 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        #[cfg(feature = "diagnostics")]
+        let landing = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        overlap_add(o::TAIL, (landing - tail).as_nanos() as u64);
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
+        #[cfg(feature = "diagnostics")]
+        overlap_add(o::LAND, landing.elapsed().as_nanos() as u64);
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -5889,6 +5895,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
+        #[cfg(feature = "diagnostics")]
+        let stage_b = (std::time::Instant::now(), late && crate::queue::waiting_runs() > 0);
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -5978,6 +5986,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
+            #[cfg(feature = "diagnostics")]
+            stage_b_ended(stage_b);
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -7614,6 +7624,12 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        // [`OVERLAP`] from `o::COPY` on, summed here and added once.
+        #[cfg(feature = "diagnostics")]
+        let mut kinds = [0u64; 15];
+        // Whether a step before wrote title memory: fills after it are not free to be done early.
+        #[cfg(feature = "diagnostics")]
+        let mut title_written = false;
         let mut textures: Vec<crate::texture::PreludeUpload> = Vec::new();
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
@@ -7625,6 +7641,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
+                        title_written = true;
                     }
                     batch.fill();
                     if !batch.due.is_empty() {
@@ -7651,6 +7668,12 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
+                        kinds[o::FILLS - o::COPY] += 1;
+                        kinds[o::FILL_BYTES - o::COPY] += len as u64;
+                        if !title_written && !touches(air, src, src + len) {
+                            kinds[o::EARLY - o::COPY] += 1;
+                            kinds[o::EARLY_BYTES - o::COPY] += len as u64;
+                        }
                     }
                     crate::port::filled(src, len);
                     if wide_fills() {
@@ -7664,6 +7687,10 @@ impl HostList {
                 }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        title_written = true;
+                    }
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
                     }
@@ -7685,6 +7712,7 @@ impl HostList {
                     {
                         refreshes += 1;
                         refreshed += *len as u64;
+                        kinds[o::REFRESHES - o::COPY] += 1;
                     }
                     batch.add(shadow, *address, *len);
                     continue;
@@ -7693,6 +7721,10 @@ impl HostList {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        title_written = true;
+                    }
                     if matches!(step, Step::Run(_)) {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
@@ -7712,10 +7744,14 @@ impl HostList {
                     {
                         add(C::Runs, 1);
                         add(C::RunUs, started.elapsed().as_micros() as u64);
+                        kinds[o::RUN - o::COPY] += started.elapsed().as_nanos() as u64;
+                        kinds[o::RUN + 1 - o::COPY] += 1;
                     }
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
+                    #[cfg(feature = "diagnostics")]
+                    let began = std::time::Instant::now();
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every
@@ -7729,10 +7765,16 @@ impl HostList {
                     {
                         add(C::GpuWrites, 1);
                         add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
+                        kinds[o::GPU_WRITE - o::COPY] += began.elapsed().as_nanos() as u64;
+                        kinds[o::GPU_WRITE + 1 - o::COPY] += 1;
                     }
                     continue;
                 }
                 Step::Texture(upload) => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        kinds[o::TEXTURES - o::COPY] += 1;
+                    }
                     if batch.texture_due(&upload.staging) {
                         batch.due.push(upload.staging.clone());
                     }
@@ -7740,8 +7782,21 @@ impl HostList {
                     continue;
                 }
             };
-            us += started.elapsed();
+            let took = started.elapsed();
+            us += took;
             bytes += copied as u64;
+            #[cfg(feature = "diagnostics")]
+            match step {
+                Step::Copy(..) => {
+                    kinds[0] += took.as_nanos() as u64;
+                    kinds[1] += 1;
+                }
+                Step::Fill(..) => kinds[o::FILL_NS - o::COPY] += took.as_nanos() as u64,
+                _ => {
+                    kinds[o::PLACED - o::COPY] += took.as_nanos() as u64;
+                    kinds[o::PLACED + 1 - o::COPY] += 1;
+                }
+            }
         }
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
@@ -7752,6 +7807,9 @@ impl HostList {
             add(C::Refreshes, refreshes);
             add(C::RefreshBytes, refreshed);
             SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
+            for (i, n) in kinds.into_iter().enumerate() {
+                overlap_add(o::COPY + i, n);
+            }
         }
         // Finish refreshing any textures not already refreshed in `refresh_front`
         // (or invalidated by a title write), then claim the ones whose staging
@@ -7842,6 +7900,93 @@ impl Split {
         let now = std::time::Instant::now();
         SPLIT[i].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
     }
+}
+
+/// Since the last frame-rate line, what tells whether preparing the next
+/// submission could run beside sending this one ([`overlap_line`]).
+#[cfg(feature = "diagnostics")]
+static OVERLAP: [std::sync::atomic::AtomicU64; 21] = [const { std::sync::atomic::AtomicU64::new(0) }; 21];
+#[cfg(feature = "diagnostics")]
+mod o {
+    /// Submissions sent ahead, and of them those with another in the line.
+    pub(super) const SENT: usize = 0;
+    pub(super) const SENT_WAITING: usize = 1;
+    /// Nanoseconds from the snapshots to the sending, and of them with another in the line.
+    pub(super) const B: usize = 2;
+    pub(super) const B_WAITING: usize = 3;
+    /// Nanoseconds after `submit` under the submission lock, and landing after it.
+    pub(super) const TAIL: usize = 4;
+    pub(super) const LAND: usize = 5;
+    /// Per kind of step: nanoseconds, then how many (copies, placed, ours, ranges given to shaders).
+    pub(super) const COPY: usize = 6;
+    pub(super) const PLACED: usize = 8;
+    pub(super) const RUN: usize = 10;
+    pub(super) const GPU_WRITE: usize = 12;
+    /// Fills: nanoseconds (also those done together), how many, bytes; and those
+    /// free to be done early: how many, bytes.
+    pub(super) const FILL_NS: usize = 14;
+    pub(super) const FILLS: usize = 15;
+    pub(super) const FILL_BYTES: usize = 16;
+    pub(super) const EARLY: usize = 17;
+    pub(super) const EARLY_BYTES: usize = 18;
+    /// Refreshes noted, textures noted.
+    pub(super) const REFRESHES: usize = 19;
+    pub(super) const TEXTURES: usize = 20;
+}
+
+#[cfg(feature = "diagnostics")]
+fn overlap_add(i: usize, n: u64) {
+    OVERLAP[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The end of a submission's sending: `began` at its snapshots, `waiting`
+/// whether another was in the line then.
+#[cfg(feature = "diagnostics")]
+fn stage_b_ended((began, waiting): (std::time::Instant, bool)) {
+    let ns = began.elapsed().as_nanos() as u64;
+    overlap_add(o::SENT, 1);
+    overlap_add(o::B, ns);
+    if waiting {
+        overlap_add(o::SENT_WAITING, 1);
+        overlap_add(o::B_WAITING, ns);
+    }
+}
+
+/// [`OVERLAP`], per frame, for the frame-rate line.
+#[cfg(feature = "diagnostics")]
+fn overlap_line(frames: f64) {
+    let v: Vec<f64> = OVERLAP.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let ms = |i: usize| v[i] / 1e6;
+    let mb = |i: usize| v[i] / 1048576.0;
+    let early_ms = if v[o::FILL_BYTES] > 0.0 { ms(o::FILL_NS) * v[o::EARLY_BYTES] / v[o::FILL_BYTES] } else { 0.0 };
+    tracing::info!(
+        "submit overlap potential per frame: {:.1} submissions sent ahead, {:.1} of them with another in the line; snapshots to \
+         sending {:.1} ms, {:.1} of it with another in the line; after sending {:.1} ms under the submission lock, {:.1} landing; \
+         the lists' steps: copies {:.1} ms in {:.0}, placed {:.1} in {:.0}, steps of ours {:.1} in {:.0}, ranges given to shaders \
+         {:.1} in {:.0}, fills {:.1} ms in {:.0} of {:.1} MB ({:.0} of {:.1} MB free to be done early, about {early_ms:.1} ms), {:.0} \
+         refreshes and {:.0} textures noted",
+        v[o::SENT],
+        v[o::SENT_WAITING],
+        ms(o::B),
+        ms(o::B_WAITING),
+        ms(o::TAIL),
+        ms(o::LAND),
+        ms(o::COPY),
+        v[o::COPY + 1],
+        ms(o::PLACED),
+        v[o::PLACED + 1],
+        ms(o::RUN),
+        v[o::RUN + 1],
+        ms(o::GPU_WRITE),
+        v[o::GPU_WRITE + 1],
+        ms(o::FILL_NS),
+        v[o::FILLS],
+        mb(o::FILL_BYTES),
+        v[o::EARLY],
+        mb(o::EARLY_BYTES),
+        v[o::REFRESHES],
+        v[o::TEXTURES],
+    );
 }
 
 /// The split of the preparing, per frame, for the frame-rate line.
@@ -8681,7 +8826,10 @@ impl Batch {
         let took = started.elapsed();
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        {
+            SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+            overlap_add(o::FILL_NS, took.as_nanos() as u64);
+        }
     }
 
     /// The textures due are brought up to date.
@@ -9366,6 +9514,8 @@ impl Meter {
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);
+            #[cfg(feature = "diagnostics")]
+            overlap_line(frames);
             {
                 let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 if passes + compares > 0.0 {
@@ -11440,4 +11590,3 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(None), 10_000);
     }
 }
-

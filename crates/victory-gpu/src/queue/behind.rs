@@ -804,6 +804,12 @@ pub(super) fn queued() -> u64 {
     QUEUED.load(Relaxed)
 }
 
+/// Submissions in the line behind the one being done.
+#[cfg(feature = "diagnostics")]
+pub(super) fn waiting_runs() -> usize {
+    LANE.waiting_runs()
+}
+
 /// Something a queue may stand at moved.
 pub(super) fn wake() {
     LANE.wake();
