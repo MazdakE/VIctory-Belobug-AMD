@@ -5407,6 +5407,8 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        let tails = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {

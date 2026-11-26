@@ -466,6 +466,12 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// Submissions waiting in the line behind the one being done ([`behind`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn waiting_runs() -> usize {
+    behind::waiting_runs()
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {

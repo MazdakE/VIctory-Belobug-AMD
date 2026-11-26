@@ -246,6 +246,12 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// Submissions in the line not begun (the one being done is not in it).
+    #[cfg(feature = "diagnostics")]
+    fn waiting_runs(&self) -> usize {
+        self.lock().items.iter().filter(|e| e.what.runs()).count()
+    }
+
     /// Waits until at most `most` presents are in the line.
     pub(super) fn wait_presents(&self, most: usize) {
         let mut state = self.lock();
